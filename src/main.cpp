@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -58,6 +59,8 @@ void raise_open_file_limit() {
 }
 
 constexpr int kReportIntervalMs = 60'000;
+constexpr std::uint64_t kMicrosecondsPerTenth = 100'000;
+constexpr std::uint64_t kTenthsPerSecond = 10;
 
 struct Problems {
     std::uint64_t untrusted = 0;
@@ -65,6 +68,7 @@ struct Problems {
     std::uint64_t header_timeouts = 0;
     std::uint64_t limit_reached = 0;
     std::uint64_t memory_shed = 0;
+    std::vector<std::uint64_t> memory_paused_us;
     std::uint64_t share_refused = 0;
     std::uint64_t flows_evicted = 0;
     std::uint64_t udp_dropped = 0;
@@ -80,6 +84,7 @@ Problems count_problems(const std::vector<Metrics>& metrics) {
         total.header_timeouts += shard.header_timeouts.load(kRelaxed);
         total.limit_reached += shard.limit_reached.load(kRelaxed);
         total.memory_shed += shard.memory_shed.load(kRelaxed);
+        total.memory_paused_us.push_back(shard.memory_paused_us.load(kRelaxed));
         total.share_refused += shard.share_refused.load(kRelaxed);
         total.flows_evicted += shard.flows_evicted.load(kRelaxed);
         total.udp_dropped += shard.udp_dropped.load(kRelaxed);
@@ -89,17 +94,31 @@ Problems count_problems(const std::vector<Metrics>& metrics) {
     return total;
 }
 
+std::uint64_t most_paused_worker_us(const Problems& current, const Problems& before) {
+    std::uint64_t most = 0;
+    for (std::size_t worker = 0; worker < current.memory_paused_us.size(); ++worker)
+        most = std::max(most, current.memory_paused_us[worker] - before.memory_paused_us[worker]);
+    return most;
+}
+
 std::string describe_changes(const Problems& current, const Problems& before) {
     std::string text;
-    const auto add = [&text](std::uint64_t delta, std::string_view what) {
+    const auto append = [&text](std::string_view item) {
+        text += std::format("{}{}", text.empty() ? "" : ", ", item);
+    };
+    const auto add = [&append](std::uint64_t delta, std::string_view what) {
         if (delta != 0)
-            text += std::format("{}{} {}", text.empty() ? "" : ", ", delta, what);
+            append(std::format("{} {}", delta, what));
     };
     add(current.untrusted - before.untrusted, "untrusted peers");
     add(current.invalid_header - before.invalid_header, "invalid headers");
     add(current.header_timeouts - before.header_timeouts, "header timeouts");
     add(current.limit_reached - before.limit_reached, "refused at a limit");
     add(current.memory_shed - before.memory_shed, "closed under memory pressure");
+    if (const auto tenths = most_paused_worker_us(current, before) / kMicrosecondsPerTenth;
+        tenths != 0)
+        append(std::format("accepting paused for up to {}.{} s per worker under memory pressure",
+                           tenths / kTenthsPerSecond, tenths % kTenthsPerSecond));
     add(current.share_refused - before.share_refused, "refused over a client's share");
     add(current.flows_evicted - before.flows_evicted, "UDP flows evicted");
     add(current.udp_dropped - before.udp_dropped, "UDP datagrams dropped");
@@ -218,7 +237,7 @@ int supervise(const Config& config) {
     FairShare fair_share(config.max_connections);
     const auto memory_limit =
         config.transport == Transport::Tcp ? find_memory_limit() : std::nullopt;
-    const auto memory_guard = memory_limit ? MemoryGuard(*memory_limit) : MemoryGuard();
+    auto memory_guard = memory_limit ? MemoryGuard(*memory_limit) : MemoryGuard();
     const TcpShared tcp_shared{
         .balancer = balancer, .fair_share = fair_share, .memory_guard = memory_guard};
     auto threads =

@@ -22,6 +22,8 @@ constexpr std::uint64_t kPressurePercent = 80;
 constexpr std::uint64_t kPercent = 100;
 constexpr std::size_t kUsageTextBytes = 32;
 constexpr std::size_t kStatTextBytes = 8192;
+constexpr auto kHeapReleaseInterval = std::chrono::seconds(1);
+constexpr auto kHeapReleaseWait = std::chrono::milliseconds(250);
 
 std::optional<std::uint64_t> parse_count(std::string_view text) noexcept {
     std::uint64_t count = 0;
@@ -102,6 +104,30 @@ bool MemoryGuard::under_pressure() const noexcept {
     std::array<char, kStatTextBytes> stat_text{};
     const auto cache = parse_file_cache_bytes(read_file(stat_file_, stat_text)).value_or(0);
     return *used - std::min(*used, cache) >= threshold_bytes_;
+}
+
+bool MemoryGuard::start_heap_release(std::chrono::steady_clock::time_point now) noexcept {
+    if (!enabled())
+        return false;
+    auto started = heap_release_started_.load(std::memory_order_relaxed);
+    const auto finished = heap_release_finished_.load(std::memory_order_relaxed);
+    return finished >= started && now >= finished + kHeapReleaseInterval &&
+           heap_release_started_.compare_exchange_strong(started, now, std::memory_order_relaxed);
+}
+
+void MemoryGuard::finish_heap_release(std::chrono::steady_clock::time_point now) noexcept {
+    heap_release_finished_.store(now, std::memory_order_relaxed);
+}
+
+MemoryGuard::HeapRelease
+MemoryGuard::heap_release_since(std::chrono::steady_clock::time_point reading) const noexcept {
+    const auto started = heap_release_started_.load(std::memory_order_relaxed);
+    const auto finished = heap_release_finished_.load(std::memory_order_relaxed);
+    if (finished > reading)
+        return HeapRelease::Finished;
+    if (finished < started && reading - started < kHeapReleaseWait)
+        return HeapRelease::Running;
+    return HeapRelease::None;
 }
 
 } // namespace erikslund::mmproxy

@@ -2,6 +2,8 @@
 // Watch the cgroup memory limit, so the proxy closes stalled connections before the kernel's OOM
 // killer ends every tunnel at once.
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -31,11 +33,19 @@ public:
     [[nodiscard]] bool enabled() const noexcept;
     [[nodiscard]] std::uint64_t threshold_bytes() const noexcept;
     [[nodiscard]] bool under_pressure() const noexcept;
+    enum class HeapRelease : std::uint8_t { None, Running, Finished };
+
+    [[nodiscard]] bool start_heap_release(std::chrono::steady_clock::time_point now) noexcept;
+    void finish_heap_release(std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] HeapRelease heap_release_since(
+        std::chrono::steady_clock::time_point reading) const noexcept;
 
 private:
     FileDescriptor usage_file_;
     FileDescriptor stat_file_;
     std::uint64_t threshold_bytes_ = 0;
+    std::atomic<std::chrono::steady_clock::time_point> heap_release_started_{};
+    std::atomic<std::chrono::steady_clock::time_point> heap_release_finished_{};
 };
 
 } // namespace erikslund::mmproxy

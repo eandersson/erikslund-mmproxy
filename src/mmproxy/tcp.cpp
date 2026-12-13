@@ -18,6 +18,7 @@
 
 #include <fcntl.h>
 #include <linux/sockios.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
@@ -540,7 +541,7 @@ public:
             expire(now);
             sweep_pipes(now);
             guard_memory(now);
-            if (listener_events_ == 0 && now >= resume_accept_at_)
+            if (listener_events_ == 0 && !memory_pressure_ && now >= resume_accept_at_)
                 resume_accepting(now);
             for (int index = 0; index < count; ++index) {
                 handle_event(events[static_cast<std::size_t>(index)], now);
@@ -557,10 +558,10 @@ private:
         const auto now = Clock::now();
         auto wake_at = now + kPollInterval;
         if (memory_pressure_)
-            wake_at = now + kMemoryCheckInterval;
+            wake_at = std::min(wake_at, next_memory_check_);
         else if (memory_guard_.enabled())
             wake_at = now + kMemoryPollInterval;
-        if (listener_events_ == 0)
+        if (listener_events_ == 0 && !memory_pressure_)
             wake_at = std::min(wake_at, resume_accept_at_);
         for (const auto& queue : deadlines_) {
             if (!queue.empty())
@@ -581,8 +582,30 @@ private:
     }
 
     void resume_accepting(Clock::time_point now) {
-        if (!watch_listener(EPOLLIN))
+        if (!watch_listener(EPOLLIN)) {
             resume_accept_at_ = now + kPollInterval;
+            return;
+        }
+        count_memory_pause(now);
+        memory_pause_counted_to_.reset();
+    }
+
+    void pause_for_memory(Clock::time_point now) {
+        if (memory_pause_counted_to_)
+            count_memory_pause(now);
+        else
+            memory_pause_counted_to_ = now;
+        pause_accepting(now);
+    }
+
+    void count_memory_pause(Clock::time_point now) {
+        if (!memory_pause_counted_to_ || now <= *memory_pause_counted_to_)
+            return;
+        const auto paused =
+            std::chrono::duration_cast<std::chrono::microseconds>(now - *memory_pause_counted_to_);
+        metrics_.memory_paused_us.fetch_add(static_cast<std::uint64_t>(paused.count()),
+                                            std::memory_order_relaxed);
+        *memory_pause_counted_to_ += paused;
     }
 
     void enter_phase(ConnectionId id, Connection& connection, Phase phase, Clock::time_point now,
@@ -614,8 +637,9 @@ private:
         pipes_.discard(connection.to_client.pipe);
         if (connection.counted_client)
             fair_share_.release(*connection.counted_client);
-        limit_orphan_lifetime(connection.client, memory_pressure_, orphan_timeout(config_));
-        limit_orphan_lifetime(connection.backend, memory_pressure_, kOrphanTimeout);
+        const bool shedding = shedding_for_memory();
+        limit_orphan_lifetime(connection.client, shedding, orphan_timeout(config_));
+        limit_orphan_lifetime(connection.backend, shedding, kOrphanTimeout);
         connections_.erase(entry);
         balancer_.closed(worker_index_);
     }
@@ -721,14 +745,43 @@ private:
         if (!memory_guard_.enabled() || now < next_memory_check_)
             return;
         next_memory_check_ = now + kMemoryCheckInterval;
-        memory_pressure_ = memory_guard_.under_pressure();
+        read_memory(now);
         if (!memory_pressure_)
             return;
-        pause_accepting(now);
+        if (memory_guard_.start_heap_release(now)) {
+            static_cast<void>(::malloc_trim(0));
+            const auto trimmed = Clock::now();
+            memory_guard_.finish_heap_release(trimmed);
+            read_memory(trimmed);
+            if (!memory_pressure_) {
+                next_memory_check_ = trimmed + kMemoryCheckInterval;
+                return;
+            }
+        }
+        auto release = memory_guard_.heap_release_since(memory_read_at_);
+        if (release == MemoryGuard::HeapRelease::Finished) {
+            read_memory(Clock::now());
+            if (!memory_pressure_)
+                return;
+            release = memory_guard_.heap_release_since(memory_read_at_);
+        }
+        pause_for_memory(memory_read_at_);
+        if (release != MemoryGuard::HeapRelease::None)
+            return;
         shed_largest_connections();
         const auto finished = Clock::now();
         next_memory_check_ = finished + std::max<Clock::duration>(kMemoryCheckInterval,
-                                                                  (finished - now) * 2);
+                                                                  (finished - memory_read_at_) * 2);
+    }
+
+    void read_memory(Clock::time_point now) {
+        memory_read_at_ = now;
+        memory_pressure_ = memory_guard_.under_pressure();
+    }
+
+    [[nodiscard]] bool shedding_for_memory() const {
+        return memory_pressure_ &&
+               memory_guard_.heap_release_since(memory_read_at_) == MemoryGuard::HeapRelease::None;
     }
 
     void shed_largest_connections() {
@@ -1110,6 +1163,8 @@ private:
     void handle_event(const epoll_event& event, Clock::time_point now) {
         const std::uint64_t token = event.data.u64;
         if (token == kListenerToken) {
+            if (listener_events_ == 0)
+                return;
             if ((event.events & EPOLLERR) != 0)
                 throw SystemError("TCP listener reported an error");
             accept_clients(now);
@@ -1146,7 +1201,7 @@ private:
     Metrics& metrics_;
     Balancer& balancer_;
     FairShare& fair_share_;
-    const MemoryGuard& memory_guard_;
+    MemoryGuard& memory_guard_;
     std::size_t worker_index_;
     FileDescriptor listener_;
     std::size_t connection_limit_;
@@ -1160,7 +1215,9 @@ private:
     std::uint32_t listener_events_ = 0;
     Clock::time_point resume_accept_at_{};
     Clock::time_point next_memory_check_{};
+    Clock::time_point memory_read_at_{};
     Clock::time_point next_pipe_sweep_{};
+    std::optional<Clock::time_point> memory_pause_counted_to_;
     bool memory_pressure_ = false;
 };
 

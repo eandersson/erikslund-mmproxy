@@ -28,6 +28,7 @@ struct alignas(64) Metrics {
     std::atomic_uint64_t header_timeouts{0};
     std::atomic_uint64_t limit_reached{0};
     std::atomic_uint64_t memory_shed{0};
+    std::atomic_uint64_t memory_paused_us{0};
     std::atomic_uint64_t share_refused{0};
     std::atomic_uint64_t flows_evicted{0};
     std::atomic_uint64_t udp_dropped{0};

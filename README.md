@@ -14,8 +14,6 @@ proxy on the host's private relay-facing IP at port `8443`.
 1. Bind the backend to loopback. In this example it listens on `127.0.0.1:3333` and receives raw
    application data after mmproxy removes the PROXY header.
 
-   If mmproxy is the only ingress for `erikslund-solo-pool`, leave `proxy_protocol_from` unset in
-   the pool configuration. The pool reads the original client address from the TCP socket.
 2. Copy the relay allowlist.
 
    ```bash

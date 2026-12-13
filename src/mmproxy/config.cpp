@@ -33,6 +33,7 @@ constexpr int kMaxTimeoutMs = 86'400'000;
 constexpr int kMinHeaderBytesLimit = static_cast<int>(kMaxProxyV1HeaderSize);
 constexpr int kMaxHeaderBytesLimit = static_cast<int>(kMaxProxyHeaderSize);
 constexpr int kSecondsToMilliseconds = 1000;
+constexpr int kMaxGoVerbosity = 2;
 constexpr rlim_t kReservedDescriptors = 64;
 constexpr rlim_t kDescriptorsPerWorker = 3;
 constexpr rlim_t kDescriptorsPerPipe = 2;
@@ -242,7 +243,7 @@ bool apply_flag(Config& config, std::string_view argument) {
 }
 
 std::string_view go_spelling(std::string_view option) {
-    constexpr std::array<std::string_view, 6> kGoOnlyOptions = {"-l", "-4", "-6", "-p",
+    constexpr std::array<std::string_view, 7> kGoOnlyOptions = {"-l", "-4", "-6", "-p", "-v",
                                                                 "-listeners", "-close-after"};
     if (option.starts_with("--") && std::ranges::contains(kGoOnlyOptions, option.substr(1)))
         return option.substr(1);
@@ -287,6 +288,8 @@ void apply_option(Config& config, std::string_view option, std::string_view valu
     else if (option == "--max-header-bytes")
         config.max_header_bytes =
             read_size(value, option, kMinHeaderBytesLimit, kMaxHeaderBytesLimit);
+    else if (option == "-v")
+        static_cast<void>(read_integer(value, option, 0, kMaxGoVerbosity));
     else
         throw ConfigError(std::format("unknown option '{}'", option));
 }

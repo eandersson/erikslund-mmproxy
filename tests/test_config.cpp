@@ -99,6 +99,19 @@ TEST_CASE("-listeners above the worker maximum runs the most workers, --workers 
     CHECK_THROWS_AS(parse_with_required({"-listeners", "0"}), ConfigError);
 }
 
+TEST_CASE("-v takes verbosity from 0 to 2 and ignores it") {
+    CHECK(parse_with_required({"-v", "2", "-p", "udp"}).transport == Transport::Udp);
+    CHECK(parse_with_required({"--v", "0", "-close-after", "5"}).udp_timeout ==
+          std::chrono::seconds(5));
+    CHECK(parse_with_required({"-v=1"}).transport == Transport::Tcp);
+    for (const auto value : {"3", "-1", "--listen"}) {
+        CHECK_THROWS_WITH_AS(parse_with_required({"-v", value}), doctest::Contains("from 0 to 2"),
+                             ConfigError);
+    }
+    CHECK_THROWS_WITH_AS(parse_with_required({"-v"}), doctest::Contains("expected a value"),
+                         ConfigError);
+}
+
 TEST_CASE("Workers split a total so their shares differ by at most one") {
     CHECK(worker_share(10, 4, 0) == 3);
     CHECK(worker_share(10, 4, 1) == 3);

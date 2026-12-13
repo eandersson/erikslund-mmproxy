@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(erikslund_mmproxy VERSION 0.1.0 LANGUAGES CXX)
+project(erikslund_mmproxy VERSION 1.0.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "mmproxy requires Linux transparent sockets and epoll")

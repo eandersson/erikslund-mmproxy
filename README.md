@@ -86,7 +86,7 @@ proxy on the host's private relay-facing IP at port `8443`.
     ```
 
 11. Check the log for the ready line, such as
-    `mmproxy 0.1.0 ready (4 workers, 65536 connections or flows)`.
+    `mmproxy 1.0.0 ready (4 workers, 65536 connections or flows)`.
 
     ```bash
     docker compose -f compose.prod.yaml logs proxy

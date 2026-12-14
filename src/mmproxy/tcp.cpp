@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <list>
 #include <optional>
 #include <ranges>
@@ -44,7 +45,7 @@ constexpr unsigned int kSpliceFlags = SPLICE_F_MOVE | SPLICE_F_NONBLOCK;
 constexpr std::size_t kEventBatch = 64;
 constexpr std::size_t kAcceptBatch = 32;
 constexpr auto kPollInterval = std::chrono::milliseconds(250);
-constexpr auto kPipeSweepInterval = std::chrono::seconds(1);
+constexpr auto kPipeGrowthRetryInterval = std::chrono::seconds(1);
 constexpr auto kMemoryPollInterval = std::chrono::milliseconds(25);
 constexpr auto kMemoryCheckInterval = std::chrono::milliseconds(5);
 constexpr std::size_t kShedDivisor = 8;
@@ -128,8 +129,7 @@ Readiness event_readiness(Side source, Side event_side, std::uint32_t events) {
 struct Pipe {
     FileDescriptor read_end;
     FileDescriptor write_end;
-    bool grown = false;          // holds one of the worker's streaming pipe slots
-    bool growth_refused = false; // the per-user budget is spent, so stop asking for this pipe
+    bool grown = false; // holds one of the worker's streaming pipe slots
 };
 
 class PipePool {
@@ -138,8 +138,11 @@ public:
 
     [[nodiscard]] std::optional<Pipe> acquire() {
         if (!idle_.empty()) {
-            auto pipe = std::move(idle_.back());
-            idle_.pop_back();
+            auto chosen = std::ranges::find(idle_, true, &Pipe::grown);
+            if (chosen == idle_.end())
+                chosen = std::prev(idle_.end());
+            std::optional<Pipe> pipe = std::move(*chosen);
+            idle_.erase(chosen);
             return pipe;
         }
         std::array<int, 2> ends{};
@@ -149,11 +152,14 @@ public:
     }
 
     void grow(Pipe& pipe) {
-        if (pipe.grown || pipe.growth_refused || grown_ == streaming_limit_)
+        if (pipe.grown || grown_ == streaming_limit_)
+            return;
+        const auto now = Clock::now();
+        if (now < retry_growth_at_)
             return;
         const auto size = static_cast<int>(kStreamingPipeBytes);
         if (::fcntl(pipe.write_end.get(), F_SETPIPE_SZ, size) < 0) {
-            pipe.growth_refused = true;
+            retry_growth_at_ = now + kPipeGrowthRetryInterval;
             return;
         }
         pipe.grown = true;
@@ -161,8 +167,16 @@ public:
     }
 
     void release(std::optional<Pipe>& pipe) {
-        if (pipe && !pipe->grown && !pipe->growth_refused && idle_.size() < kCachedPipesPerWorker)
+        if (pipe && pipe->grown && idle_.size() == kCachedPipesPerWorker) {
+            const auto plain = std::ranges::find(idle_, false, &Pipe::grown);
+            if (plain != idle_.end())
+                std::swap(*plain, *pipe);
+        }
+        if (pipe && idle_.size() < kCachedPipesPerWorker) {
             idle_.push_back(std::move(*pipe));
+            pipe.reset();
+            return;
+        }
         discard(pipe);
     }
 
@@ -176,6 +190,7 @@ private:
     std::vector<Pipe> idle_;
     std::size_t streaming_limit_;
     std::size_t grown_ = 0;
+    Clock::time_point retry_growth_at_{};
 };
 
 struct Direction {
@@ -184,7 +199,6 @@ struct Direction {
     std::optional<Pipe> pipe;
     std::size_t piped_bytes = 0;
     bool use_splice = false;
-    bool spliced_recently = false;
     bool eof = false;
 
     [[nodiscard]] bool has_staged() const { return staged_sent != staged.size(); }
@@ -216,16 +230,11 @@ struct Connection {
     std::uint32_t client_events = 0;
     std::uint32_t backend_events = 0;
     std::size_t outstanding = 0;
-    bool in_pipe_sweep = false;
     bool reset_survivor = false;
     bool awaiting_flush = false;
 
     [[nodiscard]] Direction& direction_from(Side side) {
         return side == Side::Client ? to_backend : to_client;
-    }
-
-    [[nodiscard]] bool holds_pipe() const {
-        return to_backend.pipe.has_value() || to_client.pipe.has_value();
     }
 
     [[nodiscard]] int socket(Side side) const {
@@ -416,7 +425,7 @@ PumpStatus send_staged(Direction& direction, int destination, bool& moved) {
     return PumpStatus::Ok;
 }
 
-PumpStatus drain_pipe(Direction& direction, int destination, PipePool& pipes, bool& moved) {
+PumpStatus drain_pipe(Direction& direction, int destination, bool& moved) {
     if (!direction.pipe)
         return PumpStatus::DestinationFailed;
     const auto sent = ::splice(direction.pipe->read_end.get(), nullptr, destination, nullptr,
@@ -425,32 +434,28 @@ PumpStatus drain_pipe(Direction& direction, int destination, PipePool& pipes, bo
         return sent < 0 ? write_failure(errno) : PumpStatus::DestinationFailed;
     direction.piped_bytes -= static_cast<std::size_t>(sent);
     moved = true;
-    if (direction.piped_bytes == 0 && !direction.use_splice)
-        pipes.release(direction.pipe);
     return PumpStatus::Ok;
 }
 
 PumpStatus splice_through(Direction& direction, int source, int destination, PipePool& pipes,
                           bool& moved) {
+    direction.pipe = pipes.acquire();
+    if (!direction.pipe)
+        return PumpStatus::CopyInstead;
+    pipes.grow(*direction.pipe);
     for (std::size_t round = 0; round < kSpliceRoundsPerEvent; ++round) {
-        if (!direction.pipe)
-            direction.pipe = pipes.acquire();
-        if (!direction.pipe)
-            return PumpStatus::CopyInstead;
-        pipes.grow(*direction.pipe);
         const auto received = ::splice(source, nullptr, direction.pipe->write_end.get(), nullptr,
                                        kSpliceRequestBytes, kSpliceFlags);
-        if (received < 0) {
+        if (received <= 0) {
+            if (received == 0)
+                return PumpStatus::CopyInstead;
             if (!is_retryable(errno))
                 return PumpStatus::SourceFailed;
             return round == 0 ? PumpStatus::CopyInstead : PumpStatus::Ok;
         }
-        if (received == 0)
-            return PumpStatus::CopyInstead;
         direction.piped_bytes = static_cast<std::size_t>(received);
-        direction.spliced_recently = true;
         direction.use_splice = direction.piped_bytes >= kMinimumSpliceBytes;
-        const auto status = drain_pipe(direction, destination, pipes, moved);
+        const auto status = drain_pipe(direction, destination, moved);
         if (status != PumpStatus::Ok || direction.piped_bytes != 0 || !direction.use_splice)
             return status;
     }
@@ -491,7 +496,7 @@ PumpStatus pump(Direction& direction, int source, int destination, Readiness rea
     if (direction.piped_bytes != 0) {
         if (!ready.destination_writable)
             return PumpStatus::Ok;
-        return drain_pipe(direction, destination, pipes, moved);
+        return drain_pipe(direction, destination, moved);
     }
     if (direction.eof || !ready.source_readable)
         return PumpStatus::Ok;
@@ -499,7 +504,6 @@ PumpStatus pump(Direction& direction, int source, int destination, Readiness rea
         const auto status = splice_through(direction, source, destination, pipes, moved);
         if (status != PumpStatus::CopyInstead)
             return status;
-        pipes.release(direction.pipe);
         direction.use_splice = false;
     }
     return copy_through(direction, source, destination, scratch, moved);
@@ -539,7 +543,6 @@ public:
             }
             const auto now = Clock::now();
             expire(now);
-            sweep_pipes(now);
             guard_memory(now);
             if (listener_events_ == 0 && !memory_pressure_ && now >= resume_accept_at_)
                 resume_accepting(now);
@@ -710,37 +713,6 @@ private:
         return quiet >= capped_by_idle(config_, kBlockedPeerTimeout) && unread_bytes(survivor) != 0;
     }
 
-    void sweep_pipes(Clock::time_point now) {
-        if (now < next_pipe_sweep_)
-            return;
-        next_pipe_sweep_ = now + kPipeSweepInterval;
-        std::erase_if(pipe_holders_, [this](ConnectionId id) {
-            const auto entry = connections_.find(id);
-            if (entry == connections_.end())
-                return true;
-            auto& connection = entry->second;
-            release_idle_pipe(connection.to_backend);
-            release_idle_pipe(connection.to_client);
-            connection.in_pipe_sweep = connection.holds_pipe();
-            return !connection.in_pipe_sweep;
-        });
-    }
-
-    void join_pipe_sweep(ConnectionId id, Connection& connection) {
-        if (connection.in_pipe_sweep || !connection.holds_pipe())
-            return;
-        connection.in_pipe_sweep = true;
-        pipe_holders_.push_back(id);
-    }
-
-    void release_idle_pipe(Direction& direction) {
-        if (direction.pipe && direction.piped_bytes == 0 && !direction.spliced_recently) {
-            pipes_.release(direction.pipe);
-            direction.use_splice = false;
-        }
-        direction.spliced_recently = false;
-    }
-
     void guard_memory(Clock::time_point now) {
         if (!memory_guard_.enabled() || now < next_memory_check_)
             return;
@@ -907,6 +879,8 @@ private:
         const int from = connection.socket(source);
         const int to = connection.socket(opposite(source));
         const auto status = pump(direction, from, to, ready, pipes_, scratch_, moved);
+        if (direction.pipe && direction.piped_bytes == 0)
+            pipes_.release(direction.pipe);
         if (status != PumpStatus::SourceEnded)
             return status;
         const bool error_may_be_hidden =
@@ -933,7 +907,6 @@ private:
         const auto status = pump_from(connection, failed, ready, moved);
         if (status == PumpStatus::DestinationFailed)
             return Result::Salvaged;
-        join_pipe_sweep(id, connection);
         const bool source_is_empty =
             ready.source_readable && !moved && !rescued.pending() && !rescued.eof;
         if (status == PumpStatus::SourceFailed || source_is_empty) {
@@ -1115,7 +1088,6 @@ private:
         if (download != PumpStatus::Ok)
             return start_salvage(id, connection, side_that_failed(download, Side::Backend), now);
 
-        join_pipe_sweep(id, connection);
         if (connection.to_backend.eof && connection.to_client.eof)
             return Result::Done;
         if (moved)
@@ -1209,14 +1181,12 @@ private:
     PipePool pipes_;
     std::vector<std::uint8_t> scratch_ = std::vector<std::uint8_t>(kScratchBytes);
     Connections connections_;
-    std::vector<ConnectionId> pipe_holders_;
     std::array<DeadlineQueue, kPhaseCount> deadlines_;
     ConnectionId next_id_ = 1;
     std::uint32_t listener_events_ = 0;
     Clock::time_point resume_accept_at_{};
     Clock::time_point next_memory_check_{};
     Clock::time_point memory_read_at_{};
-    Clock::time_point next_pipe_sweep_{};
     std::optional<Clock::time_point> memory_pause_counted_to_;
     bool memory_pressure_ = false;
 };

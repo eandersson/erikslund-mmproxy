@@ -907,14 +907,18 @@ private:
         const auto status = pump_from(connection, failed, ready, moved);
         if (status == PumpStatus::DestinationFailed)
             return Result::Salvaged;
+        if (moved)
+            connection.last_progress = now;
+        if (status == PumpStatus::SourceFailed && unread_bytes(connection.socket(failed)) != 0) {
+            rescued.use_splice = false;
+            return Result::Keep;
+        }
         const bool source_is_empty =
             ready.source_readable && !moved && !rescued.pending() && !rescued.eof;
         if (status == PumpStatus::SourceFailed || source_is_empty) {
             rescued.eof = true;
             connection.reset_survivor = true;
         }
-        if (moved)
-            connection.last_progress = now;
         if (!rescued.eof || rescued.pending() || connection.awaiting_flush)
             return Result::Keep;
         return await_flush(id, connection, now);
@@ -1161,9 +1165,9 @@ private:
 
     void close_connection(Connections::iterator entry, Result result) {
         count_close(result);
-        const bool abort = result == Result::Salvaged ||
-                           (result == Result::ResourceLimit && is_draining(entry->second.phase));
-        if (abort)
+        const bool cut_off =
+            result == Result::ResourceLimit && entry->second.phase != Phase::Header;
+        if (result == Result::Salvaged || cut_off)
             remove_with_reset(entry);
         else
             remove(entry);

@@ -1,18 +1,24 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <random>
 #include <span>
-#include <stdexcept>
 #include <stop_token>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include "mmproxy/address.hpp"
 #include "mmproxy/balancer.hpp"
@@ -23,6 +29,21 @@
 #include "mmproxy/metrics.hpp"
 #include "mmproxy/socket.hpp"
 #include "mmproxy/tcp.hpp"
+#include "test_sockets.hpp"
+
+namespace {
+
+std::atomic<bool> refuse_registrations = false;
+
+} // namespace
+
+extern "C" int epoll_ctl(int epoll, int operation, int descriptor, epoll_event* event) noexcept {
+    if (operation == EPOLL_CTL_ADD && refuse_registrations) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return static_cast<int>(::syscall(SYS_epoll_ctl, epoll, operation, descriptor, event));
+}
 
 namespace erikslund::mmproxy {
 namespace {
@@ -31,6 +52,7 @@ constexpr std::string_view kUnknownHeader = "PROXY UNKNOWN\r\n";
 constexpr int kSmallReceiveBuffer = 4096;
 constexpr std::size_t kConnections = 4;
 constexpr std::size_t kStreamBytes = 2 << 20;
+constexpr std::size_t kAfterUrgentByte = 20'000;
 
 FileDescriptor small_window_socket() {
     FileDescriptor socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
@@ -41,16 +63,6 @@ FileDescriptor small_window_socket() {
     const int buffer = kSmallReceiveBuffer;
     REQUIRE(::setsockopt(socket.get(), SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer)) == 0);
     return socket;
-}
-
-Endpoint local_endpoint(const FileDescriptor& socket) {
-    sockaddr_storage address{};
-    socklen_t length = sizeof(address);
-    REQUIRE(::getsockname(socket.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0);
-    const auto endpoint = from_socket_address(address);
-    if (!endpoint)
-        throw std::runtime_error("getsockname returned an unsupported address family");
-    return *endpoint;
 }
 
 FileDescriptor backend_listener() {
@@ -115,6 +127,49 @@ bool receive_exactly(const FileDescriptor& socket, std::span<char> bytes) {
     return ::recv(socket.get(), &extra, sizeof(extra), 0) == 0;
 }
 
+struct Received {
+    std::vector<char> bytes;
+    bool reset = false;
+};
+
+Received receive_all(const FileDescriptor& socket) {
+    Received received;
+    std::vector<char> chunk(64 << 10);
+    while (true) {
+        const auto count = ::recv(socket.get(), chunk.data(), chunk.size(), 0);
+        if (count <= 0) {
+            received.reset = count < 0 && errno == ECONNRESET;
+            return received;
+        }
+        received.bytes.insert(received.bytes.end(), chunk.begin(), chunk.begin() + count);
+    }
+}
+
+bool wait_until_acknowledged(const FileDescriptor& socket) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    int unacknowledged = 0;
+    while (::ioctl(socket.get(), TIOCOUTQ, &unacknowledged) == 0) {
+        if (unacknowledged == 0)
+            return true;
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+struct Pair {
+    explicit Pair(const LoopbackWorker& proxy) {
+        REQUIRE(::connect(client.get(), proxy.address.data(), proxy.address.length) == 0);
+        REQUIRE(send_bytes(client, kUnknownHeader));
+        backend = FileDescriptor(::accept4(proxy.backend.get(), nullptr, nullptr, SOCK_CLOEXEC));
+        REQUIRE(backend);
+    }
+
+    FileDescriptor client = small_window_socket();
+    FileDescriptor backend;
+};
+
 struct Stream {
     std::vector<char> sent;
     std::vector<char> received = std::vector<char>(kStreamBytes);
@@ -160,6 +215,47 @@ TEST_CASE("Streams sharing a worker's pipes each arrive whole and in order") {
         CHECK(stream.received_exactly);
         CHECK(stream.received == stream.sent);
     }
+}
+
+TEST_CASE("Everything received before a reset is delivered, also past an urgent byte") {
+    LoopbackWorker proxy;
+    Pair pair(proxy);
+    const int enabled = 1;
+    REQUIRE(::setsockopt(pair.backend.get(), SOL_SOCKET, SO_OOBINLINE, &enabled,
+                         sizeof(enabled)) == 0);
+    auto sent = stream_bytes(0);
+    sent.resize(kStreamBytes * 3 / 4);
+    const auto before = std::span(sent).first(sent.size() - kAfterUrgentByte - 1);
+    const auto after = std::span(sent).last(kAfterUrgentByte);
+    REQUIRE(send_bytes(pair.client, before));
+    REQUIRE(::send(pair.client.get(), &sent[before.size()], 1, MSG_OOB) == 1);
+    REQUIRE(send_bytes(pair.client, after));
+    REQUIRE(wait_until_acknowledged(pair.client));
+    const linger reset{.l_onoff = 1, .l_linger = 0};
+    REQUIRE(::setsockopt(pair.client.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    pair.client = FileDescriptor();
+
+    const auto received = receive_all(pair.backend);
+    CHECK(received.bytes.size() == sent.size());
+    CHECK(received.bytes == sent);
+    CHECK(received.reset);
+}
+
+TEST_CASE("A stream cut short because its socket can't be watched ends with a reset") {
+    LoopbackWorker proxy;
+    Pair pair(proxy);
+    const auto sent = stream_bytes(0);
+    REQUIRE(send_bytes(pair.client, std::span(sent).first(sent.size() / 2)));
+    std::jthread upload{[&] {
+        static_cast<void>(send_bytes(pair.client, std::span(sent).last(sent.size() / 2)));
+        static_cast<void>(send_bytes(pair.client, sent));
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    refuse_registrations = true;
+    const auto received = receive_all(pair.backend);
+    refuse_registrations = false;
+    CHECK(received.bytes.size() < 2 * sent.size());
+    CHECK(received.reset);
 }
 
 } // namespace

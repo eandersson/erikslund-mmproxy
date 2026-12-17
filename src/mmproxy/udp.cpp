@@ -145,6 +145,22 @@ std::uint64_t flow_token(std::size_t slot, std::uint32_t generation) {
     return (static_cast<std::uint64_t>(generation) << kSlotIdBits) | (slot + 1);
 }
 
+bool may_be_broadcast(const FileDescriptor& socket, const Endpoint& endpoint) {
+    if (endpoint.address.family != AF_INET)
+        return false;
+    const auto target = to_socket_address(endpoint);
+    const auto connect_error = [&] {
+        return ::connect(socket.get(), target.data(), target.length) == 0 ? 0 : errno;
+    };
+    const int error = connect_error();
+    const bool out_of_memory = error == ENOBUFS || error == ENOMEM;
+    if (error != EACCES)
+        return out_of_memory;
+    constexpr int kEnabled = 1;
+    return ::setsockopt(socket.get(), SOL_SOCKET, SO_BROADCAST, &kEnabled, sizeof(kEnabled)) != 0 ||
+           connect_error() != EACCES;
+}
+
 class UdpWorker {
 public:
     UdpWorker(const Config& config, FileDescriptor listener, std::size_t flow_limit,
@@ -412,6 +428,8 @@ private:
         auto socket = open_backend_socket(config_, *backend, claimed_source, SOCK_DGRAM);
         if (!socket)
             return socket;
+        if (claimed_source && may_be_broadcast(*socket, *claimed_source))
+            return std::unexpected(BackendFailure::Bind);
         const auto destination = to_socket_address(*backend);
         if (::connect(socket->get(), destination.data(), destination.length) < 0)
             return std::unexpected(BackendFailure::Connect);

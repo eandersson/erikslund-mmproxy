@@ -437,6 +437,10 @@ PumpStatus drain_pipe(Direction& direction, int destination, bool& moved) {
     return PumpStatus::Ok;
 }
 
+bool splice_is_refused(int error) {
+    return error == EINVAL || error == ENOSYS || error == EPERM;
+}
+
 PumpStatus splice_through(Direction& direction, int source, int destination, PipePool& pipes,
                           bool& moved) {
     direction.pipe = pipes.acquire();
@@ -449,7 +453,7 @@ PumpStatus splice_through(Direction& direction, int source, int destination, Pip
         if (received <= 0) {
             if (received == 0)
                 return PumpStatus::CopyInstead;
-            if (!is_retryable(errno))
+            if (!is_retryable(errno) && !splice_is_refused(errno))
                 return PumpStatus::SourceFailed;
             return round == 0 ? PumpStatus::CopyInstead : PumpStatus::Ok;
         }
@@ -965,6 +969,7 @@ private:
         if (failed == Side::Backend)
             metrics_.count_backend_failure(BackendFailure::Forwarding);
         abandon(connection.direction_from(opposite(failed)));
+        reset_on_close(failed == Side::Client ? connection.client : connection.backend);
         connection.failed_side = failed;
         connection.last_progress = now;
         connection.outstanding = unacknowledged_bytes(connection.socket(opposite(failed)));

@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -34,6 +36,8 @@
 namespace {
 
 std::atomic<bool> refuse_registrations = false;
+std::atomic<bool> refuse_splicing = false;
+std::atomic<bool> fail_next_splice = false;
 
 } // namespace
 
@@ -45,6 +49,20 @@ extern "C" int epoll_ctl(int epoll, int operation, int descriptor, epoll_event* 
     return static_cast<int>(::syscall(SYS_epoll_ctl, epoll, operation, descriptor, event));
 }
 
+extern "C" ssize_t splice(int source, off64_t* source_offset, int destination,
+                          off64_t* destination_offset, std::size_t size, unsigned int flags) {
+    if (refuse_splicing) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (fail_next_splice.exchange(false)) {
+        errno = EIO;
+        return -1;
+    }
+    return ::syscall(SYS_splice, source, source_offset, destination, destination_offset, size,
+                     flags);
+}
+
 namespace erikslund::mmproxy {
 namespace {
 
@@ -53,6 +71,7 @@ constexpr int kSmallReceiveBuffer = 4096;
 constexpr std::size_t kConnections = 4;
 constexpr std::size_t kStreamBytes = 2 << 20;
 constexpr std::size_t kAfterUrgentByte = 20'000;
+constexpr auto kIdleTimeout = std::chrono::milliseconds(400);
 
 FileDescriptor small_window_socket() {
     FileDescriptor socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
@@ -73,19 +92,25 @@ FileDescriptor backend_listener() {
     return socket;
 }
 
-Config one_grown_pipe_config(const FileDescriptor& backend) {
+using ConfigChange = void (*)(Config&);
+
+Config one_grown_pipe_config(const FileDescriptor& backend, ConfigChange change) {
     Config config;
     config.listen = *parse_endpoint("127.0.0.1:0");
     config.backend_ipv4 = local_endpoint(backend);
     config.streaming_pipe_budget = 1;
     REQUIRE(config.trusted.add("127.0.0.1/32"));
+    change(config);
     return config;
 }
 
 struct LoopbackWorker {
+    explicit LoopbackWorker(ConfigChange change = [](Config&) {})
+        : config(one_grown_pipe_config(backend, change)) {}
+
     Metrics metrics;
     FileDescriptor backend = backend_listener();
-    Config config = one_grown_pipe_config(backend);
+    Config config;
     FileDescriptor listener = make_listener(config);
     SocketAddress address = to_socket_address(local_endpoint(listener));
     MemoryGuard guard;
@@ -177,7 +202,7 @@ struct Stream {
     bool received_exactly = false;
 };
 
-TEST_CASE("Streams sharing a worker's pipes each arrive whole and in order") {
+void check_that_streams_arrive_whole() {
     LoopbackWorker proxy;
     std::vector<FileDescriptor> clients;
     std::vector<FileDescriptor> backends;
@@ -215,6 +240,61 @@ TEST_CASE("Streams sharing a worker's pipes each arrive whole and in order") {
         CHECK(stream.received_exactly);
         CHECK(stream.received == stream.sent);
     }
+}
+
+TEST_CASE("Streams sharing a worker's pipes each arrive whole and in order") {
+    check_that_streams_arrive_whole();
+}
+
+TEST_CASE("Streams arrive whole and in order where the kernel refuses to splice") {
+    refuse_splicing = true;
+    check_that_streams_arrive_whole();
+    refuse_splicing = false;
+}
+
+TEST_CASE("A worker at its connection limit turns only the next client away") {
+    LoopbackWorker proxy([](Config& config) { config.max_connections = 1; });
+    const Pair admitted(proxy);
+    const auto refused = small_window_socket();
+    REQUIRE(::connect(refused.get(), proxy.address.data(), proxy.address.length) == 0);
+
+    char byte = 'x';
+    CHECK(::recv(refused.get(), &byte, sizeof(byte), 0) <= 0);
+    CHECK(proxy.metrics.limit_reached.load() == 1);
+    REQUIRE(send_bytes(admitted.client, std::span(&byte, 1)));
+    CHECK(::recv(admitted.backend.get(), &byte, sizeof(byte), 0) == 1);
+}
+
+TEST_CASE("A stream outlives the idle timeout as long as bytes keep coming") {
+    constexpr auto kPause = std::chrono::milliseconds(50);
+    LoopbackWorker proxy([](Config& config) { config.idle_timeout = kIdleTimeout; });
+    const Pair pair(proxy);
+    char byte = 'x';
+    for (auto waited = kPause; waited < 2 * kIdleTimeout; waited += kPause) {
+        std::this_thread::sleep_for(kPause);
+        REQUIRE(send_bytes(pair.client, std::span(&byte, 1)));
+        REQUIRE(::recv(pair.backend.get(), &byte, sizeof(byte), 0) == 1);
+    }
+    CHECK(::recv(pair.backend.get(), &byte, sizeof(byte), 0) == 0);
+}
+
+TEST_CASE("A new listener can use the address right after the old one closed") {
+    Config config;
+    config.listen = *parse_endpoint("127.0.0.1:0");
+    auto listener = make_listener(config);
+    config.listen = local_endpoint(listener);
+    const auto address = to_socket_address(config.listen);
+    auto client = small_window_socket();
+    REQUIRE(::connect(client.get(), address.data(), address.length) == 0);
+    {
+        pollfd waiting{.fd = listener.get(), .events = POLLIN, .revents = 0};
+        REQUIRE(::poll(&waiting, 1, 5'000) == 1);
+        const FileDescriptor accepted(::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC));
+        REQUIRE(accepted);
+    }
+    client = FileDescriptor();
+    listener = FileDescriptor();
+    CHECK_NOTHROW(static_cast<void>(make_listener(config)));
 }
 
 TEST_CASE("Everything received before a reset is delivered, also past an urgent byte") {
@@ -256,6 +336,22 @@ TEST_CASE("A stream cut short because its socket can't be watched ends with a re
     refuse_registrations = false;
     CHECK(received.bytes.size() < 2 * sent.size());
     CHECK(received.reset);
+}
+
+TEST_CASE("A download given up because a system call failed ends with a reset") {
+    LoopbackWorker proxy;
+    const Pair pair(proxy);
+    const auto sent = stream_bytes(0);
+    fail_next_splice = true;
+    std::jthread upload{[&] {
+        static_cast<void>(send_bytes(pair.client, sent));
+        static_cast<void>(::shutdown(pair.client.get(), SHUT_WR));
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto uploaded = receive_all(pair.backend);
+    CHECK(uploaded.bytes == sent);
+    REQUIRE_FALSE(fail_next_splice.exchange(false));
+    CHECK(receive_all(pair.client).reset);
 }
 
 } // namespace

@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -71,6 +72,10 @@ constexpr int kSmallReceiveBuffer = 4096;
 constexpr std::size_t kConnections = 4;
 constexpr std::size_t kStreamBytes = 2 << 20;
 constexpr std::size_t kAfterUrgentByte = 20'000;
+constexpr std::size_t kAnswerBytes = 32 << 10;
+constexpr std::size_t kMaxKeptBytes = 2 * kStreamBytes;
+constexpr auto kReceiveDeadline = std::chrono::seconds(10);
+constexpr auto kPauseBeforeReading = std::chrono::milliseconds(100);
 constexpr auto kIdleTimeout = std::chrono::milliseconds(400);
 
 FileDescriptor small_window_socket() {
@@ -114,11 +119,11 @@ struct LoopbackWorker {
     FileDescriptor listener = make_listener(config);
     SocketAddress address = to_socket_address(local_endpoint(listener));
     MemoryGuard guard;
-    Balancer balancer{1};
+    Balancer balancer{config.workers, config.max_connections};
     FairShare fair_share{config.max_connections};
     TcpShared shared{.balancer = balancer, .fair_share = fair_share, .memory_guard = guard};
     std::jthread worker{[this](const std::stop_token& stop) {
-        run_tcp(stop, config, std::move(listener), config.max_connections, metrics, shared, 0);
+        run_tcp(stop, config, std::move(listener), metrics, shared, 0);
     }};
 };
 
@@ -152,22 +157,44 @@ bool receive_exactly(const FileDescriptor& socket, std::span<char> bytes) {
     return ::recv(socket.get(), &extra, sizeof(extra), 0) == 0;
 }
 
+enum class End { StillOpen, Normal, Reset };
+
 struct Received {
     std::vector<char> bytes;
-    bool reset = false;
+    End end = End::StillOpen;
 };
 
 Received receive_all(const FileDescriptor& socket) {
+    const auto deadline = std::chrono::steady_clock::now() + kReceiveDeadline;
     Received received;
     std::vector<char> chunk(64 << 10);
-    while (true) {
+    while (std::chrono::steady_clock::now() < deadline) {
         const auto count = ::recv(socket.get(), chunk.data(), chunk.size(), 0);
         if (count <= 0) {
-            received.reset = count < 0 && errno == ECONNRESET;
+            if (count == 0)
+                received.end = End::Normal;
+            else if (errno == ECONNRESET)
+                received.end = End::Reset;
             return received;
         }
-        received.bytes.insert(received.bytes.end(), chunk.begin(), chunk.begin() + count);
+        const auto kept = std::min(static_cast<std::size_t>(count),
+                                   kMaxKeptBytes - received.bytes.size());
+        received.bytes.insert(received.bytes.end(), chunk.data(), chunk.data() + kept);
     }
+    return received;
+}
+
+std::jthread send_endlessly(const FileDescriptor& socket, const std::vector<char>& bytes) {
+    return std::jthread([&socket, &bytes](const std::stop_token& stop) {
+        while (!stop.stop_requested() && send_bytes(socket, bytes))
+            continue;
+    });
+}
+
+void close_with_reset(FileDescriptor& socket) {
+    const linger reset{.l_onoff = 1, .l_linger = 0};
+    REQUIRE(::setsockopt(socket.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    socket = FileDescriptor();
 }
 
 bool wait_until_acknowledged(const FileDescriptor& socket) {
@@ -184,8 +211,10 @@ bool wait_until_acknowledged(const FileDescriptor& socket) {
 }
 
 struct Pair {
-    explicit Pair(const LoopbackWorker& proxy) {
-        REQUIRE(::connect(client.get(), proxy.address.data(), proxy.address.length) == 0);
+    explicit Pair(const LoopbackWorker& proxy) : Pair(proxy, proxy.address) {}
+
+    Pair(const LoopbackWorker& proxy, const SocketAddress& address) {
+        REQUIRE(::connect(client.get(), address.data(), address.length) == 0);
         REQUIRE(send_bytes(client, kUnknownHeader));
         backend = FileDescriptor(::accept4(proxy.backend.get(), nullptr, nullptr, SOCK_CLOEXEC));
         REQUIRE(backend);
@@ -194,6 +223,18 @@ struct Pair {
     FileDescriptor client = small_window_socket();
     FileDescriptor backend;
 };
+
+void stop_forwarding(LoopbackWorker& proxy) {
+    const Pair opened_later(proxy);
+    const timeval timeout{.tv_sec = 0, .tv_usec = 500'000};
+    REQUIRE(::setsockopt(opened_later.backend.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)) == 0);
+    proxy.worker.request_stop();
+    char last_byte = 'x';
+    REQUIRE(send_bytes(opened_later.client, std::span(&last_byte, 1)));
+    static_cast<void>(::recv(opened_later.backend.get(), &last_byte, sizeof(last_byte), 0));
+    std::this_thread::sleep_for(kPauseBeforeReading);
+}
 
 struct Stream {
     std::vector<char> sent;
@@ -258,11 +299,56 @@ TEST_CASE("A worker at its connection limit turns only the next client away") {
     const auto refused = small_window_socket();
     REQUIRE(::connect(refused.get(), proxy.address.data(), proxy.address.length) == 0);
 
-    char byte = 'x';
-    CHECK(::recv(refused.get(), &byte, sizeof(byte), 0) <= 0);
+    CHECK(receive_all(refused).end == End::Normal);
     CHECK(proxy.metrics.limit_reached.load() == 1);
+    char byte = 'x';
     REQUIRE(send_bytes(admitted.client, std::span(&byte, 1)));
     CHECK(::recv(admitted.backend.get(), &byte, sizeof(byte), 0) == 1);
+}
+
+TEST_CASE("Every slot is filled before a client is turned away, whichever worker accepts") {
+    LoopbackWorker proxy([](Config& config) {
+        config.workers = 2;
+        config.max_connections = 3;
+    });
+    auto listener = make_listener(proxy.config);
+    const auto address = to_socket_address(local_endpoint(listener));
+    Metrics metrics;
+    const std::jthread second_worker{[&](const std::stop_token& stop) {
+        run_tcp(stop, proxy.config, std::move(listener), metrics, proxy.shared, 1);
+    }};
+    std::vector<Pair> admitted;
+    while (admitted.size() < proxy.config.max_connections)
+        admitted.emplace_back(proxy, address);
+    CHECK(metrics.limit_reached.load() == 0);
+
+    const auto refused = small_window_socket();
+    REQUIRE(::connect(refused.get(), address.data(), address.length) == 0);
+    CHECK(receive_all(refused).end == End::Normal);
+    CHECK(metrics.limit_reached.load() == 1);
+}
+
+TEST_CASE("A client refused after sending data gets a reset") {
+    constexpr std::string_view kUpload = "PROXY UNKNOWN\r\nupload";
+    constexpr int kHeldByOthers = 7;
+    ConfigChange change = [](Config& config) { config.max_connections = kHeldByOthers + 1; };
+    SUBCASE("It is over its share") {}
+    SUBCASE("Its backend refuses the connection") {
+        change = [](Config& config) { config.backend_ipv4 = *parse_endpoint("127.0.0.1:1"); };
+    }
+    SUBCASE("Its address family has no backend") {
+        change = [](Config& config) { config.backend_ipv4.reset(); };
+    }
+    LoopbackWorker proxy(change);
+    const auto relay = parse_endpoint("127.0.0.1:0")->address;
+    for (int held = 0; held < kHeldByOthers; ++held)
+        REQUIRE(proxy.fair_share.admit(relay));
+    const auto client = small_window_socket();
+    REQUIRE(::connect(client.get(), proxy.address.data(), proxy.address.length) == 0);
+    REQUIRE(send_bytes(client, kUpload));
+    const auto received = receive_all(client);
+    CHECK(received.bytes.empty());
+    CHECK(received.end == End::Reset);
 }
 
 TEST_CASE("A stream outlives the idle timeout as long as bytes keep coming") {
@@ -311,14 +397,12 @@ TEST_CASE("Everything received before a reset is delivered, also past an urgent 
     REQUIRE(::send(pair.client.get(), &sent[before.size()], 1, MSG_OOB) == 1);
     REQUIRE(send_bytes(pair.client, after));
     REQUIRE(wait_until_acknowledged(pair.client));
-    const linger reset{.l_onoff = 1, .l_linger = 0};
-    REQUIRE(::setsockopt(pair.client.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
-    pair.client = FileDescriptor();
+    close_with_reset(pair.client);
 
     const auto received = receive_all(pair.backend);
     CHECK(received.bytes.size() == sent.size());
     CHECK(received.bytes == sent);
-    CHECK(received.reset);
+    CHECK(received.end == End::Reset);
 }
 
 TEST_CASE("A stream cut short because its socket can't be watched ends with a reset") {
@@ -335,7 +419,7 @@ TEST_CASE("A stream cut short because its socket can't be watched ends with a re
     const auto received = receive_all(pair.backend);
     refuse_registrations = false;
     CHECK(received.bytes.size() < 2 * sent.size());
-    CHECK(received.reset);
+    CHECK(received.end == End::Reset);
 }
 
 TEST_CASE("A download given up because a system call failed ends with a reset") {
@@ -351,7 +435,86 @@ TEST_CASE("A download given up because a system call failed ends with a reset") 
     const auto uploaded = receive_all(pair.backend);
     CHECK(uploaded.bytes == sent);
     REQUIRE_FALSE(fail_next_splice.exchange(false));
-    CHECK(receive_all(pair.client).reset);
+    CHECK(receive_all(pair.client).end == End::Reset);
+}
+
+TEST_CASE("A stream cut off because the proxy stops ends with a reset") {
+    LoopbackWorker proxy;
+    const Pair pair(proxy);
+    bool upload = false;
+    SUBCASE("An upload") { upload = true; }
+    SUBCASE("A download") {}
+    const auto& sender = upload ? pair.client : pair.backend;
+    const auto& receiver = upload ? pair.backend : pair.client;
+    const auto sent = stream_bytes(0);
+    const auto endless = send_endlessly(sender, sent);
+    char byte{};
+    REQUIRE(::recv(receiver.get(), &byte, sizeof(byte), 0) == 1);
+    proxy.worker.request_stop();
+    CHECK(receive_all(receiver).end == End::Reset);
+}
+
+TEST_CASE("Data sent before the proxy stops still arrives ahead of the reset") {
+    LoopbackWorker proxy;
+    Pair pair(proxy);
+    auto answer = stream_bytes(0);
+    answer.resize(kAnswerBytes);
+    REQUIRE(send_bytes(pair.backend, answer));
+    REQUIRE(wait_until_acknowledged(pair.backend));
+    SUBCASE("The stream was still open") {}
+    SUBCASE("The sender had just reset it") { close_with_reset(pair.backend); }
+    stop_forwarding(proxy);
+    const auto received = receive_all(pair.client);
+    CHECK(received.bytes == answer);
+    CHECK(received.end == End::Reset);
+}
+
+TEST_CASE("A client reads a finished download only after the proxy gave up waiting") {
+    LoopbackWorker proxy;
+    const Pair pair(proxy);
+    auto answer = stream_bytes(0);
+    answer.resize(kAnswerBytes);
+    REQUIRE(send_bytes(pair.backend, answer));
+    REQUIRE(::shutdown(pair.backend.get(), SHUT_WR) == 0);
+    REQUIRE(wait_until_acknowledged(pair.backend));
+    stop_forwarding(proxy);
+    SUBCASE("It gets the rest if it sent nothing more") {
+        proxy.worker.join();
+        const auto received = receive_all(pair.client);
+        CHECK(received.bytes == answer);
+        CHECK(received.end == End::Normal);
+    }
+    SUBCASE("It gets a reset if it was still sending") {
+        REQUIRE(send_bytes(pair.client, kUnknownHeader));
+        proxy.worker.join();
+        const auto received = receive_all(pair.client);
+        CHECK(received.bytes.size() < answer.size());
+        CHECK(received.end == End::Reset);
+    }
+}
+
+TEST_CASE("A finished stream arrives whole although its receiver sends while the proxy stops") {
+    LoopbackWorker proxy;
+    const Pair pair(proxy);
+    bool upload = false;
+    SUBCASE("An upload") { upload = true; }
+    SUBCASE("A download") {}
+    const auto& sender = upload ? pair.client : pair.backend;
+    const auto& receiver = upload ? pair.backend : pair.client;
+    auto sent = stream_bytes(0);
+    sent.resize(kAnswerBytes);
+    REQUIRE(send_bytes(sender, sent));
+    REQUIRE(::shutdown(sender.get(), SHUT_WR) == 0);
+    REQUIRE(wait_until_acknowledged(sender));
+    const auto endless = send_endlessly(receiver, sent);
+    Received cut_off;
+    std::jthread reader{[&cut_off, &sender] { cut_off = receive_all(sender); }};
+    stop_forwarding(proxy);
+    const auto received = receive_all(receiver);
+    CHECK(received.bytes == sent);
+    CHECK(received.end == End::Normal);
+    reader.join();
+    CHECK(cut_off.end == End::Reset);
 }
 
 } // namespace

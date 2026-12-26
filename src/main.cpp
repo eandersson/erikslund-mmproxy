@@ -170,8 +170,7 @@ std::vector<std::jthread> start_workers(const Config& config,
                        listener = std::move(listeners[index])](std::stop_token stop) mutable {
             guard_worker(failure_event, [&] {
                 if (config.transport == Transport::Tcp)
-                    run_tcp(stop, config, std::move(listener), limit, metrics[index], tcp_shared,
-                            index);
+                    run_tcp(stop, config, std::move(listener), metrics[index], tcp_shared, index);
                 else
                     run_udp(stop, config, std::move(listener), limit, metrics[index]);
             });
@@ -233,7 +232,7 @@ int supervise(const Config& config) {
     auto listeners = make_listeners(config);
 
     std::vector<Metrics> metrics(config.workers);
-    Balancer balancer(config.workers);
+    Balancer balancer(config.workers, config.max_connections);
     FairShare fair_share(config.max_connections);
     const auto memory_limit =
         config.transport == Transport::Tcp ? find_memory_limit() : std::nullopt;

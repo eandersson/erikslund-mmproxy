@@ -33,24 +33,25 @@ proxy on the host's private relay-facing IP at port `8443`.
    ```
 
    Without the rule, step 3 sends the reply out of the host and the connection hangs. This example
-   uses table `123` and priority `10000`; pick ones that are free on your host.
+   uses table `123` and priority `10000`; pick ones that are free on your host. The protocol
+   `kernel` keeps systemd-networkd from deleting the route and rule when it restarts.
 
    ```bash
-   sudo ip route add local 0.0.0.0/0 dev lo table 123
+   sudo ip route add local 0.0.0.0/0 dev lo table 123 proto kernel
    ```
 
    ```bash
-   sudo ip rule add priority 10000 from 127.0.0.0/8 iif lo lookup 123
+   sudo ip rule add priority 10000 from 127.0.0.0/8 iif lo lookup 123 protocol kernel
    ```
 
 5. For an IPv6 backend, add the IPv6 route and rule as well.
 
    ```bash
-   sudo ip -6 route add local ::/0 dev lo table 123
+   sudo ip -6 route add local ::/0 dev lo table 123 proto kernel
    ```
 
    ```bash
-   sudo ip -6 rule add priority 10000 from ::1/128 iif lo lookup 123
+   sudo ip -6 rule add priority 10000 from ::1/128 iif lo lookup 123 protocol kernel
    ```
 
 6. Persist the rules with your host's network manager. On a systemd host, the
@@ -176,3 +177,12 @@ family. For example, an IPv4 relay can carry an IPv6 client to `[::1]:3333`.
 | `--max-header-bytes` | 4096 | `--max-header-bytes 16384` for a relay that sends large TLVs |
 | `--allow-local-relays` | Off | Needed when the allowlist covers this host, such as `127.0.0.1` for a relay on the same machine |
 | `--allow-any-relay` | Off | Needed for a `0.0.0.0/0` or `::/0` entry, which lets every host claim client addresses |
+
+## Stop or restart the proxy
+
+**Stopping the proxy ends every open TCP connection.** On SIGTERM, which Docker and systemd send, it
+waits up to one second for data it has already forwarded to arrive. Streams that are still running
+then end with a reset, so a cut-off transfer doesn't look complete.
+
+If a client or backend needs longer than that and is still sending, it can lose the end of a
+transfer that was already finished. It then gets a reset as well.

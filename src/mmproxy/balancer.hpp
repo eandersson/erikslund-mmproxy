@@ -18,8 +18,9 @@ struct Handoff {
 
 class Balancer {
 public:
-    explicit Balancer(std::size_t workers);
+    Balancer(std::size_t workers, std::size_t max_clients);
 
+    [[nodiscard]] bool admit() noexcept;
     [[nodiscard]] std::size_t choose(std::size_t accepting_worker) const noexcept;
     void hand_off(std::size_t worker, Handoff handoff);
     [[nodiscard]] std::vector<Handoff> take_handoffs(std::size_t worker);
@@ -36,6 +37,8 @@ private:
     };
 
     std::vector<Slot> slots_;
+    std::size_t max_clients_;
+    std::atomic_size_t clients_{0};
 };
 
 } // namespace erikslund::mmproxy

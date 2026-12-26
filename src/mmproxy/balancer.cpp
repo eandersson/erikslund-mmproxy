@@ -10,12 +10,22 @@
 
 namespace erikslund::mmproxy {
 
-Balancer::Balancer(std::size_t workers) : slots_(workers) {
+Balancer::Balancer(std::size_t workers, std::size_t max_clients)
+    : slots_(workers), max_clients_(max_clients) {
     for (auto& slot : slots_) {
         slot.wakeup = FileDescriptor(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
         if (!slot.wakeup)
             throw_system_error("open worker handoff descriptor");
     }
+}
+
+bool Balancer::admit() noexcept {
+    auto clients = clients_.load(std::memory_order_relaxed);
+    while (clients < max_clients_) {
+        if (clients_.compare_exchange_weak(clients, clients + 1, std::memory_order_relaxed))
+            return true;
+    }
+    return false;
 }
 
 std::size_t Balancer::choose(std::size_t accepting_worker) const noexcept {
@@ -59,6 +69,7 @@ void Balancer::opened(std::size_t worker) noexcept {
 
 void Balancer::closed(std::size_t worker) noexcept {
     slots_[worker].assigned_clients.fetch_sub(1, std::memory_order_relaxed);
+    clients_.fetch_sub(1, std::memory_order_relaxed);
 }
 
 int Balancer::inbox_descriptor(std::size_t worker) const noexcept {

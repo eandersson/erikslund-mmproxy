@@ -302,11 +302,11 @@ struct LoopbackProxy {
     FileDescriptor listener = proxy_listener(config);
     SocketAddress address = to_socket_address(local_endpoint(listener));
     Metrics metrics;
-    Balancer balancer{1};
+    Balancer balancer{1, config.max_connections};
     FairShare fair_share{config.max_connections};
     TcpShared shared{.balancer = balancer, .fair_share = fair_share, .memory_guard = guard};
     std::jthread worker{[this](const std::stop_token& stop) {
-        run_tcp(stop, config, std::move(listener), config.max_connections, metrics, shared, 0);
+        run_tcp(stop, config, std::move(listener), metrics, shared, 0);
     }};
 
     [[nodiscard]] bool paused() const { return metrics.memory_paused_us.load() != 0; }

@@ -20,7 +20,6 @@ struct TcpShared {
 };
 
 void run_tcp(const std::stop_token& stop, const Config& config, FileDescriptor listener,
-             std::size_t connection_limit, Metrics& metrics, const TcpShared& shared,
-             std::size_t worker_index);
+             Metrics& metrics, const TcpShared& shared, std::size_t worker_index);
 
 } // namespace erikslund::mmproxy

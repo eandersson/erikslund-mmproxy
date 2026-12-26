@@ -13,6 +13,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -52,6 +53,7 @@ constexpr std::size_t kShedDivisor = 8;
 constexpr auto kOrphanTimeout = std::chrono::milliseconds(60'000);
 constexpr auto kBlockedPeerTimeout = std::chrono::milliseconds(5'000);
 constexpr auto kAcknowledgementCheckInterval = std::chrono::milliseconds(20);
+constexpr auto kStopDeliveryTimeout = std::chrono::milliseconds(1'000);
 constexpr std::uint64_t kListenerToken = 0;
 constexpr std::uint64_t kInboxToken = 1;
 constexpr unsigned int kSideBits = 1;
@@ -239,6 +241,11 @@ struct Connection {
 
     [[nodiscard]] int socket(Side side) const {
         return side == Side::Client ? client.get() : backend.get();
+    }
+
+    [[nodiscard]] bool unfinished(Side receiver) const {
+        const auto& incoming = receiver == Side::Client ? to_client : to_backend;
+        return !incoming.eof || (reset_survivor && receiver != failed_side);
     }
 };
 
@@ -515,12 +522,12 @@ PumpStatus pump(Direction& direction, int source, int destination, Readiness rea
 
 class TcpWorker {
 public:
-    TcpWorker(const Config& config, FileDescriptor listener, std::size_t connection_limit,
-              Metrics& metrics, const TcpShared& shared, std::size_t worker_index)
+    TcpWorker(const Config& config, FileDescriptor listener, Metrics& metrics,
+              const TcpShared& shared, std::size_t worker_index)
         : config_(config), metrics_(metrics), balancer_(shared.balancer),
           fair_share_(shared.fair_share), memory_guard_(shared.memory_guard),
           worker_index_(worker_index), listener_(std::move(listener)),
-          connection_limit_(connection_limit), epoll_(::epoll_create1(EPOLL_CLOEXEC)),
+          epoll_(::epoll_create1(EPOLL_CLOEXEC)),
           pipes_(worker_share(config.streaming_pipe_budget, config.workers, worker_index)) {
         if (!epoll_)
             throw_system_error("create TCP epoll");
@@ -531,6 +538,8 @@ public:
                            inbox_events, EPOLLIN))
             throw_system_error("watch the worker inbox");
     }
+
+    ~TcpWorker() { reset_unfinished_streams(); }
 
     TcpWorker(const TcpWorker&) = delete;
     TcpWorker& operator=(const TcpWorker&) = delete;
@@ -556,10 +565,34 @@ public:
                     guard_memory(Clock::now());
             }
         }
+        listener_.reset();
+        wait_for_delivery();
     }
 
 private:
     using Connections = std::unordered_map<ConnectionId, Connection>;
+
+    void wait_for_delivery() const {
+        const auto deadline = Clock::now() + kStopDeliveryTimeout;
+        for (const auto& connection : connections_ | std::views::values) {
+            for (const auto receiver : {Side::Client, Side::Backend}) {
+                if (is_draining(connection.phase) && receiver == connection.failed_side)
+                    continue;
+                while (unacknowledged_bytes(connection.socket(receiver)) != 0 &&
+                       Clock::now() < deadline)
+                    std::this_thread::sleep_for(kAcknowledgementCheckInterval);
+            }
+        }
+    }
+
+    void reset_unfinished_streams() const {
+        for (const auto& connection : connections_ | std::views::values) {
+            if (connection.unfinished(Side::Client))
+                reset_on_close(connection.client);
+            if (connection.unfinished(Side::Backend))
+                reset_on_close(connection.backend);
+        }
+    }
 
     int poll_timeout() const {
         const auto now = Clock::now();
@@ -647,8 +680,8 @@ private:
         const bool shedding = shedding_for_memory();
         limit_orphan_lifetime(connection.client, shedding, orphan_timeout(config_));
         limit_orphan_lifetime(connection.backend, shedding, kOrphanTimeout);
-        connections_.erase(entry);
         balancer_.closed(worker_index_);
+        connections_.erase(entry);
     }
 
     void remove_with_reset(Connections::iterator entry) {
@@ -799,6 +832,10 @@ private:
                 increment(metrics_.untrusted);
                 continue;
             }
+            if (!balancer_.admit()) {
+                increment(metrics_.limit_reached);
+                continue;
+            }
             const auto owner = balancer_.choose(worker_index_);
             if (owner != worker_index_) {
                 balancer_.hand_off(owner, Handoff{.client = std::move(client), .relay = *relay});
@@ -810,11 +847,6 @@ private:
     }
 
     void adopt(FileDescriptor client, const Endpoint& relay, Clock::time_point now) {
-        if (connections_.size() >= connection_limit_) {
-            increment(metrics_.limit_reached);
-            balancer_.closed(worker_index_);
-            return;
-        }
         const auto id = next_id_++;
         const auto entry = connections_.try_emplace(id).first;
         auto& connection = entry->second;
@@ -1171,8 +1203,10 @@ private:
     void close_connection(Connections::iterator entry, Result result) {
         count_close(result);
         const bool cut_off =
-            result == Result::ResourceLimit && entry->second.phase != Phase::Header;
-        if (result == Result::Salvaged || cut_off)
+            result == Result::Salvaged || result == Result::BackendFailed ||
+            result == Result::OverShare ||
+            (result == Result::ResourceLimit && entry->second.phase != Phase::Header);
+        if (cut_off)
             remove_with_reset(entry);
         else
             remove(entry);
@@ -1185,7 +1219,6 @@ private:
     MemoryGuard& memory_guard_;
     std::size_t worker_index_;
     FileDescriptor listener_;
-    std::size_t connection_limit_;
     FileDescriptor epoll_;
     PipePool pipes_;
     std::vector<std::uint8_t> scratch_ = std::vector<std::uint8_t>(kScratchBytes);
@@ -1203,9 +1236,8 @@ private:
 } // namespace
 
 void run_tcp(const std::stop_token& stop, const Config& config, FileDescriptor listener,
-             std::size_t connection_limit, Metrics& metrics, const TcpShared& shared,
-             std::size_t worker_index) {
-    TcpWorker worker(config, std::move(listener), connection_limit, metrics, shared, worker_index);
+             Metrics& metrics, const TcpShared& shared, std::size_t worker_index) {
+    TcpWorker worker(config, std::move(listener), metrics, shared, worker_index);
     worker.run(stop);
 }
 

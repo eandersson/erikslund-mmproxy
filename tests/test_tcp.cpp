@@ -77,6 +77,7 @@ constexpr std::size_t kMaxKeptBytes = 2 * kStreamBytes;
 constexpr auto kReceiveDeadline = std::chrono::seconds(10);
 constexpr auto kPauseBeforeReading = std::chrono::milliseconds(100);
 constexpr auto kIdleTimeout = std::chrono::milliseconds(400);
+constexpr auto kHeaderTimeout = std::chrono::milliseconds(200);
 
 FileDescriptor small_window_socket() {
     FileDescriptor socket(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
@@ -224,6 +225,16 @@ struct Pair {
     FileDescriptor backend;
 };
 
+struct HeldConnects {
+    HeldConnects() { hold_connects = true; }
+    HeldConnects(const HeldConnects&) = delete;
+    HeldConnects& operator=(const HeldConnects&) = delete;
+    ~HeldConnects() {
+        hold_connects = false;
+        hold_connects.notify_all();
+    }
+};
+
 void stop_forwarding(LoopbackWorker& proxy) {
     const Pair opened_later(proxy);
     const timeval timeout{.tv_sec = 0, .tv_usec = 500'000};
@@ -304,6 +315,27 @@ TEST_CASE("A worker at its connection limit turns only the next client away") {
     char byte = 'x';
     REQUIRE(send_bytes(admitted.client, std::span(&byte, 1)));
     CHECK(::recv(admitted.backend.get(), &byte, sizeof(byte), 0) == 1);
+}
+
+TEST_CASE("Clients that leave make room for the next ones") {
+    constexpr std::size_t kSlots = 8;
+    LoopbackWorker proxy([](Config& config) { config.max_connections = kSlots; });
+    for (std::size_t visit = 0; visit < 2 * kSlots; ++visit)
+        static_cast<void>(Pair(proxy));
+    CHECK(proxy.metrics.limit_reached.load() == 0);
+    CHECK(proxy.metrics.share_refused.load() == 0);
+}
+
+TEST_CASE("A client that sends no header is dropped after the header timeout") {
+    LoopbackWorker proxy([](Config& config) { config.header_timeout = kHeaderTimeout; });
+    const auto silent = small_window_socket();
+    const auto started = std::chrono::steady_clock::now();
+    REQUIRE(::connect(silent.get(), proxy.address.data(), proxy.address.length) == 0);
+    CHECK(receive_all(silent).end == End::Normal);
+    const auto waited = std::chrono::steady_clock::now() - started;
+    CHECK(waited >= kHeaderTimeout);
+    CHECK(waited < Config().header_timeout);
+    CHECK(proxy.metrics.header_timeouts.load() == 1);
 }
 
 TEST_CASE("Every slot is filled before a client is turned away, whichever worker accepts") {
@@ -405,6 +437,27 @@ TEST_CASE("Everything received before a reset is delivered, also past an urgent 
     CHECK(received.end == End::Reset);
 }
 
+TEST_CASE("An answer arrives although the backend resets the connection at once") {
+    bool finished = false;
+    SUBCASE("The answer was cut off") {}
+    SUBCASE("The answer was finished") { finished = true; }
+    LoopbackWorker proxy;
+    const auto client = small_window_socket();
+    REQUIRE(::connect(client.get(), proxy.address.data(), proxy.address.length) == 0);
+    {
+        const HeldConnects held;
+        REQUIRE(send_bytes(client, kUnknownHeader));
+        FileDescriptor backend(::accept4(proxy.backend.get(), nullptr, nullptr, SOCK_CLOEXEC));
+        REQUIRE(send_bytes(backend, kUnknownHeader));
+        if (finished)
+            REQUIRE(::shutdown(backend.get(), SHUT_WR) == 0);
+        close_with_reset(backend);
+    }
+    const auto received = receive_all(client);
+    CHECK(std::ranges::equal(received.bytes, kUnknownHeader));
+    CHECK(received.end == (finished ? End::Normal : End::Reset));
+}
+
 TEST_CASE("A stream cut short because its socket can't be watched ends with a reset") {
     LoopbackWorker proxy;
     Pair pair(proxy);
@@ -469,28 +522,45 @@ TEST_CASE("Data sent before the proxy stops still arrives ahead of the reset") {
     CHECK(received.end == End::Reset);
 }
 
-TEST_CASE("A client reads a finished download only after the proxy gave up waiting") {
+TEST_CASE("A finished stream is read only after the proxy gave up waiting") {
+    bool upload = false;
+    bool still_sending = false;
+    SUBCASE("A download arrives whole") {}
+    SUBCASE("A download is reset if its client was still sending") { still_sending = true; }
+    SUBCASE("An upload arrives whole") { upload = true; }
+    SUBCASE("An upload is reset if its backend was still sending") {
+        upload = true;
+        still_sending = true;
+    }
+    LoopbackWorker proxy;
+    const Pair pair(proxy);
+    const auto& sender = upload ? pair.client : pair.backend;
+    const auto& receiver = upload ? pair.backend : pair.client;
+    auto sent = stream_bytes(0);
+    sent.resize(kAnswerBytes);
+    REQUIRE(send_bytes(sender, sent));
+    REQUIRE(::shutdown(sender.get(), SHUT_WR) == 0);
+    REQUIRE(wait_until_acknowledged(sender));
+    stop_forwarding(proxy);
+    if (still_sending)
+        REQUIRE(send_bytes(receiver, kUnknownHeader));
+    proxy.worker.join();
+    const auto received = receive_all(receiver);
+    CHECK((received.bytes == sent) != still_sending);
+    CHECK(received.end == (still_sending ? End::Reset : End::Normal));
+}
+
+TEST_CASE("A stopping proxy takes no new clients while it waits for the last bytes") {
     LoopbackWorker proxy;
     const Pair pair(proxy);
     auto answer = stream_bytes(0);
     answer.resize(kAnswerBytes);
     REQUIRE(send_bytes(pair.backend, answer));
-    REQUIRE(::shutdown(pair.backend.get(), SHUT_WR) == 0);
     REQUIRE(wait_until_acknowledged(pair.backend));
     stop_forwarding(proxy);
-    SUBCASE("It gets the rest if it sent nothing more") {
-        proxy.worker.join();
-        const auto received = receive_all(pair.client);
-        CHECK(received.bytes == answer);
-        CHECK(received.end == End::Normal);
-    }
-    SUBCASE("It gets a reset if it was still sending") {
-        REQUIRE(send_bytes(pair.client, kUnknownHeader));
-        proxy.worker.join();
-        const auto received = receive_all(pair.client);
-        CHECK(received.bytes.size() < answer.size());
-        CHECK(received.end == End::Reset);
-    }
+    const auto late = small_window_socket();
+    CHECK(::connect(late.get(), proxy.address.data(), proxy.address.length) != 0);
+    CHECK(receive_all(pair.client).bytes == answer);
 }
 
 TEST_CASE("A finished stream arrives whole although its receiver sends while the proxy stops") {
